@@ -13,7 +13,9 @@ export const DEFAULT_SETTINGS = {
   theme: "system", // "system" | "light" | "dark"
   defaultMode: "practice", // "practice" | "exam"
   shuffleOptions: true,
-  shuffleQuestions: false,
+  shuffleQuestions: true,
+  hideInstallBanner: false,
+  settingsVersion: 2,
 };
 
 let dbPromise = null;
@@ -169,12 +171,32 @@ export async function clearAllAttempts() {
 
 export async function getSettings() {
   const db = await initDB();
+  let stored = null;
   if (!db) {
-    return { ...DEFAULT_SETTINGS, ...readLS(LS_SETTINGS_KEY, {}) };
+    stored = readLS(LS_SETTINGS_KEY, null);
+  } else {
+    const tx = db.transaction(STORE_SETTINGS, "readonly");
+    const entry = await requestToPromise(tx.objectStore(STORE_SETTINGS).get("app"));
+    stored = entry?.value || null;
   }
-  const tx = db.transaction(STORE_SETTINGS, "readonly");
-  const entry = await requestToPromise(tx.objectStore(STORE_SETTINGS).get("app"));
-  return { ...DEFAULT_SETTINGS, ...(entry?.value || {}) };
+
+  if (!stored) {
+    return { ...DEFAULT_SETTINGS };
+  }
+
+  // Upgrade earlier settings (v1) so shuffleQuestions defaults to ON
+  if (!stored.settingsVersion || stored.settingsVersion < 2) {
+    const upgraded = {
+      ...DEFAULT_SETTINGS,
+      ...stored,
+      shuffleQuestions: true,
+      settingsVersion: 2,
+    };
+    await saveSettings(upgraded);
+    return upgraded;
+  }
+
+  return { ...DEFAULT_SETTINGS, ...stored };
 }
 
 export async function saveSettings(partial) {

@@ -24,6 +24,12 @@ import {
 } from "./scoring.js";
 
 const LETTERS = ["A", "B", "C", "D"];
+const ANDROID_APK_URL =
+  "https://github.com/Hojiakbar-Turotov/rentgentest/releases/latest/download/RentgenTest-android.apk";
+const IOS_IPA_URL =
+  "https://github.com/Hojiakbar-Turotov/rentgentest/releases/latest/download/RentgenTest-ios-unsigned.ipa";
+const RELEASES_URL =
+  "https://github.com/Hojiakbar-Turotov/rentgentest/releases/latest";
 
 const state = {
   ready: false,
@@ -49,7 +55,12 @@ const state = {
   sheetModuleId: null,
   sheetMode: "practice",
   sheetShuffleOptions: true,
-  sheetShuffleQuestions: false,
+  sheetShuffleQuestions: true,
+
+  // Install / offline guide sheet
+  installGuideTab: null, // "offline" | "ios" | null
+  deferredInstallPrompt: null,
+  swReady: false,
 
   // Active quiz session
   quiz: null,
@@ -265,7 +276,11 @@ function startMistakesQuiz(mistakeIds) {
   if (!mistakeIds.length) return;
   const slice = mistakeIds.slice(0, 24);
   const qs = slice.map((id) => QUESTION_MAP.get(id)).filter(Boolean);
-  const items = buildQuizItems(qs, false, state.settings.shuffleOptions);
+  const items = buildQuizItems(
+    qs,
+    Boolean(state.settings?.shuffleQuestions),
+    Boolean(state.settings?.shuffleOptions)
+  );
 
   state.quiz = {
     moduleId: 0,
@@ -398,6 +413,48 @@ function renderHeader(title, subtitle, rightHtml = "") {
   `;
 }
 
+function isInstalledApp() {
+  if (typeof window === "undefined") return false;
+  const standaloneMedia =
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(display-mode: standalone)").matches;
+  const iosStandalone = window.navigator?.standalone === true;
+  const capacitorNative = Boolean(window.Capacitor?.isNativePlatform?.());
+  return standaloneMedia || iosStandalone || capacitorNative;
+}
+
+function renderInstallBanner() {
+  if (isInstalledApp() || state.settings?.hideInstallBanner) return "";
+  return `
+    <section class="install-banner" aria-label="Oflayn ilovani yuklab olish">
+      <div class="install-banner-top">
+        <div style="min-width: 0; flex: 1;">
+          <div style="display: flex; align-items: center; gap: 6px; margin-bottom: 4px; flex-wrap: wrap;">
+            <span class="badge badge-primary">Oflayn rejim</span>
+            <span class="badge badge-muted">Android &amp; iPhone</span>
+          </div>
+          <div style="font-weight: 800; font-size: 0.96rem;">Oflayn ishlash uchun ilovani o'rnating</div>
+          <div style="font-size: 0.8rem; color: var(--text-muted); margin-top: 2px;">
+            Internetsiz test yechish uchun <strong>.apk</strong> / <strong>.ipa</strong> faylini yuklab oling yoki bosh ekranga qo'shing.
+          </div>
+        </div>
+        <button type="button" class="install-close" id="btn-dismiss-banner" aria-label="Yopish">✕</button>
+      </div>
+      <div class="install-actions">
+        <a href="${ANDROID_APK_URL}" target="_blank" rel="noopener noreferrer" class="btn btn-primary btn-sm">
+          Android (.apk)
+        </a>
+        <button type="button" class="btn btn-secondary btn-sm" id="btn-open-ios-guide">
+          iPhone (.ipa)
+        </button>
+        <button type="button" class="btn btn-outline btn-sm" id="btn-install-offline">
+          Oflayn o'rnatish
+        </button>
+      </div>
+    </section>
+  `;
+}
+
 function renderModulesTab() {
   const overall = computeOverallStats(MODULES, state.attempts);
   const query = state.searchQuery.trim().toLowerCase();
@@ -503,6 +560,8 @@ function renderModulesTab() {
           </div>
         </div>
       </section>
+
+      ${renderInstallBanner()}
 
       <div class="search-box">
         ${ICONS.search}
@@ -755,6 +814,32 @@ function renderStatsTab() {
           </div>
           <button type="button" class="toggle ${s.shuffleQuestions ? "on" : ""}" id="toggle-shuffle-qs" aria-label="Savollarni aralashtirish"></button>
         </div>
+      </section>
+
+      <section class="card" style="display: flex; flex-direction: column; gap: 10px;">
+        <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px;">
+          <div style="font-weight: 800; font-size: 0.96rem;">Mobil ilova (.apk / .ipa) va Oflayn</div>
+          <span class="badge ${state.swReady ? "badge-success" : "badge-muted"}">
+            ${state.swReady ? "Oflayn tayyor" : "Keshlanmoqda"}
+          </span>
+        </div>
+        <div style="font-size: 0.82rem; color: var(--text-muted);">
+          Ilovani internetsiz ishlatish uchun telefon xotirasiga o'rnating yoki Android/iPhone o'rnatish faylini yuklab oling:
+        </div>
+        <div class="install-actions">
+          <a href="${ANDROID_APK_URL}" target="_blank" rel="noopener noreferrer" class="btn btn-primary btn-sm">
+            Android (.apk)
+          </a>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-stats-ios-guide">
+            iPhone (.ipa)
+          </button>
+          <button type="button" class="btn btn-outline btn-sm" id="btn-stats-offline">
+            Oflayn qo'llanma
+          </button>
+        </div>
+        <a href="${RELEASES_URL}" target="_blank" rel="noopener noreferrer" style="font-size: 0.78rem; color: var(--primary); font-weight: 600; text-decoration: none;">
+          Barcha GitHub Releases fayllarini ko'rish →
+        </a>
       </section>
 
       <section class="card" style="display: flex; flex-direction: column; gap: 10px;">
@@ -1101,6 +1186,66 @@ function renderResultsView() {
   `;
 }
 
+function renderInstallGuideSheet() {
+  if (!state.installGuideTab) return "";
+  const isIos = state.installGuideTab === "ios";
+  return `
+    <div class="sheet-backdrop" id="install-sheet-backdrop">
+      <div class="sheet-panel" role="dialog" aria-modal="true">
+        <div class="sheet-handle"></div>
+        <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px;">
+          <h2 class="sheet-title">${isIos ? "iPhone (.ipa) va Oflayn o'rnatish" : "Oflayn ilova sifatida o'rnatish"}</h2>
+          <button type="button" class="install-close" id="btn-close-install-sheet" aria-label="Yopish">✕</button>
+        </div>
+
+        <div class="chips-row">
+          <button type="button" class="chip ${!isIos ? "active" : ""}" data-guide-tab="offline">Bosh ekranga qo'shish (Eng oson)</button>
+          <button type="button" class="chip ${isIos ? "active" : ""}" data-guide-tab="ios">iPhone (.ipa) &amp; Android (.apk)</button>
+        </div>
+
+        ${
+          isIos
+            ? `<div style="display: flex; flex-direction: column; gap: 10px; font-size: 0.86rem;">
+                <div class="step-card">
+                  <strong>1-usul (Tavsiya etiladi — 100% oflayn):</strong>
+                  <div style="color: var(--text-muted); margin-top: 3px;">
+                    iPhone da <strong>Safari</strong> orqali ushbu sahifani oching → pastki paneldagi <strong>Ulashish (Share)</strong> tugmasini bosing → <strong>"Bosh ekranga qo'shish" (Add to Home Screen)</strong> ni tanlang. Imzosiz cheklovlarsiz darhol oflayn ishlaydi!
+                  </div>
+                </div>
+                <div class="step-card">
+                  <strong>2-usul — .ipa / .apk fayllarini yuklab olish:</strong>
+                  <div style="color: var(--text-muted); margin-top: 3px;">
+                    <strong>.ipa</strong> fayli imzolanmagan bo'lib, iPhone ga o'rnatish uchun kompyuter orqali <em>AltStore</em> yoki <em>Sideloadly</em> dasturi kerak bo'ladi. Android da esa <strong>.apk</strong> to'g'ridan-to'g'ri o'rnatiladi.
+                  </div>
+                </div>
+                <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 8px;">
+                  <a href="${ANDROID_APK_URL}" target="_blank" rel="noopener noreferrer" class="btn btn-primary btn-sm">Android .apk</a>
+                  <a href="${IOS_IPA_URL}" target="_blank" rel="noopener noreferrer" class="btn btn-secondary btn-sm">iPhone .ipa</a>
+                </div>
+              </div>`
+            : `<div style="display: flex; flex-direction: column; gap: 10px; font-size: 0.86rem;">
+                <div class="step-card">
+                  <strong>Android (Chrome):</strong>
+                  <div style="color: var(--text-muted); margin-top: 3px;">
+                    Yuqori o'ng burchakdagi <strong>⋮ Menyu</strong> → <strong>"Ilovani o'rnatish"</strong> (yoki "Bosh ekranga qo'shish") tugmasini bosing, yoki quyidan tayyor <strong>.apk</strong> faylni yuklab oling.
+                  </div>
+                </div>
+                <div class="step-card">
+                  <strong>iPhone / iPad (Safari):</strong>
+                  <div style="color: var(--text-muted); margin-top: 3px;">
+                    Pastki <strong>Ulashish (□↑)</strong> tugmasini bosib <strong>"Bosh ekranga qo'shish"</strong> ni tanlang. Barcha 432 ta savol va natijalar internetsiz ishlaydi.
+                  </div>
+                </div>
+                <a href="${ANDROID_APK_URL}" target="_blank" rel="noopener noreferrer" class="btn btn-primary btn-block btn-sm">
+                  Android (.apk) faylini yuklab olish
+                </a>
+              </div>`
+        }
+      </div>
+    </div>
+  `;
+}
+
 function renderLaunchSheet() {
   if (!state.sheetModuleId) return "";
   const mod = MODULES.find((m) => m.id === state.sheetModuleId);
@@ -1246,6 +1391,7 @@ function render() {
   }
 
   bodyHtml += renderLaunchSheet();
+  bodyHtml += renderInstallGuideSheet();
   bodyHtml += renderConfirmModal();
   if (state.toastMessage) {
     bodyHtml += `<div class="toast">${esc(state.toastMessage)}</div>`;
@@ -1299,6 +1445,54 @@ function bindEvents() {
       state.sheetMode = state.settings.defaultMode || "practice";
       state.sheetShuffleOptions = Boolean(state.settings.shuffleOptions);
       state.sheetShuffleQuestions = Boolean(state.settings.shuffleQuestions);
+      render();
+    });
+  });
+
+  // Install / APK / IPA banner & guide sheet
+  document.getElementById("btn-dismiss-banner")?.addEventListener("click", async () => {
+    state.settings = await saveSettings({ hideInstallBanner: true });
+    render();
+  });
+  const triggerOfflineInstall = async () => {
+    if (state.deferredInstallPrompt) {
+      const promptEvent = state.deferredInstallPrompt;
+      state.deferredInstallPrompt = null;
+      promptEvent.prompt();
+      try {
+        await promptEvent.userChoice;
+      } catch {
+        // ignore user dismiss
+      }
+      render();
+      return;
+    }
+    state.installGuideTab = "offline";
+    render();
+  };
+  document.getElementById("btn-install-offline")?.addEventListener("click", triggerOfflineInstall);
+  document.getElementById("btn-stats-offline")?.addEventListener("click", triggerOfflineInstall);
+  document.getElementById("btn-open-ios-guide")?.addEventListener("click", () => {
+    state.installGuideTab = "ios";
+    render();
+  });
+  document.getElementById("btn-stats-ios-guide")?.addEventListener("click", () => {
+    state.installGuideTab = "ios";
+    render();
+  });
+  document.getElementById("btn-close-install-sheet")?.addEventListener("click", () => {
+    state.installGuideTab = null;
+    render();
+  });
+  document.getElementById("install-sheet-backdrop")?.addEventListener("click", (e) => {
+    if (e.target.id === "install-sheet-backdrop") {
+      state.installGuideTab = null;
+      render();
+    }
+  });
+  document.querySelectorAll("[data-guide-tab]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.installGuideTab = btn.getAttribute("data-guide-tab");
       render();
     });
   });
@@ -1537,10 +1731,29 @@ async function bootstrap() {
   state.ready = true;
   render();
 
+  window.addEventListener("beforeinstallprompt", (e) => {
+    e.preventDefault();
+    state.deferredInstallPrompt = e;
+    render();
+  });
+
+  window.addEventListener("appinstalled", () => {
+    state.deferredInstallPrompt = null;
+    state.installGuideTab = null;
+    showToast("Ilova qurilmangizga o'rnatildi! Endi oflayn ishlaydi.");
+  });
+
   if ("serviceWorker" in navigator) {
-    navigator.serviceWorker.register("./sw.js").catch(() => {
-      // ignore if unsupported in file:// or preview contexts
-    });
+    navigator.serviceWorker
+      .register("./sw.js")
+      .then(() => navigator.serviceWorker.ready)
+      .then(() => {
+        state.swReady = true;
+        render();
+      })
+      .catch(() => {
+        // ignore if unsupported in file:// or preview contexts
+      });
   }
 }
 

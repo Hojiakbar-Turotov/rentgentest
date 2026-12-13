@@ -137,7 +137,12 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('build-{0}', github.run_number) }}
-          name: RentgenTest Mobile Builds
+          name: RentgenTest Mobile Builds (${{ github.ref_name }})
+          make_latest: true
+          body: |
+            RentgenTest — 18 modulli (har birida 24 savoldan, jami 432 savol) oflayn mobil test ilovasi.
+            - **Android:** `RentgenTest-android.apk` — to'g'ridan-to'g'ri o'rnatiladi.
+            - **iPhone:** `RentgenTest-ios-unsigned.ipa` — AltStore/Sideloadly orqali o'rnatish yoki imzolash uchun (yoki Safari orqali saytni Bosh ekranga qo'shish).
           files: |
             release-files/RentgenTest-android.apk
             release-files/RentgenTest-ios-unsigned.ipa
