@@ -15,6 +15,7 @@ export const DEFAULT_SETTINGS = {
   shuffleOptions: true,
   shuffleQuestions: true,
   hideInstallBanner: false,
+  guestDismissedAuth: false,
   settingsVersion: 2,
 };
 
@@ -142,6 +143,33 @@ export async function saveAttempt(attempt) {
   tx.objectStore(STORE_ATTEMPTS).put(record);
   await txToPromise(tx);
   return record;
+}
+
+export async function upsertAttemptsBatch(records) {
+  if (!Array.isArray(records) || records.length === 0) return;
+  const all = await getAllAttempts();
+  const byId = new Map(all.map((a) => [a.id, a]));
+  for (const r of records) {
+    if (r && r.id) {
+      byId.set(r.id, r);
+    }
+  }
+  const merged = sortAttemptsNewest(Array.from(byId.values()));
+
+  const db = await initDB();
+  if (!db) {
+    writeLS(LS_ATTEMPTS_KEY, merged);
+    return;
+  }
+
+  const tx = db.transaction(STORE_ATTEMPTS, "readwrite");
+  const store = tx.objectStore(STORE_ATTEMPTS);
+  for (const r of records) {
+    if (r && r.id) {
+      store.put(r);
+    }
+  }
+  await txToPromise(tx);
 }
 
 export async function deleteAttempt(id) {

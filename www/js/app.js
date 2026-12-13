@@ -12,7 +12,22 @@ import {
   saveAttempt,
   saveDraft,
   saveSettings,
+  upsertAttemptsBatch,
 } from "./db.js";
+import {
+  initCloud,
+  pushSingleAttempt,
+  signInWithGoogle,
+  signOutGoogle,
+  syncAttemptsWithCloud,
+} from "./cloud.js";
+import {
+  clearRuntimeFirebaseConfig,
+  getRuntimeFirebaseConfig,
+  isFirebaseConfigured,
+  parseFirebaseConfigInput,
+  saveRuntimeFirebaseConfig,
+} from "./firebase-config.js";
 import {
   MAX_TOTAL_POINTS,
   POINTS_PER_CORRECT,
@@ -61,6 +76,17 @@ const state = {
   installGuideTab: null, // "offline" | "ios" | null
   deferredInstallPrompt: null,
   swReady: false,
+
+  // Cloud Auth & Sync (Beta)
+  user: null,
+  firebaseConfigured: false,
+  syncStatus: "idle", // "idle" | "syncing" | "synced" | "offline" | "error"
+  lastSyncedAt: null,
+  showAuthModal: false,
+  showFirebaseSetupModal: false,
+  firebaseConfigDraft: "",
+  authBusy: false,
+  authError: "",
 
   // Active quiz session
   quiz: null,
@@ -332,6 +358,10 @@ async function finishQuiz() {
   state.view = "results";
   render();
   window.scrollTo({ top: 0, behavior: "smooth" });
+
+  if (state.user && state.firebaseConfigured) {
+    syncOneAttemptToCloud(saved);
+  }
 }
 
 function requestFinishQuiz() {
@@ -396,19 +426,153 @@ const ICONS = {
   refresh: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>`,
 };
 
+const GOOGLE_G_SVG = `<svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true"><path fill="#4285F4" d="M23.52 12.27c0-.82-.07-1.64-.22-2.43H12v4.61h6.46a5.52 5.52 0 0 1-2.39 3.62v3.01h3.87c2.26-2.08 3.58-5.15 3.58-8.81z"/><path fill="#34A853" d="M12 24c3.24 0 5.96-1.07 7.95-2.92l-3.87-3.01c-1.08.72-2.46 1.15-4.08 1.15-3.13 0-5.79-2.11-6.74-4.96H1.26v3.1A12 12 0 0 0 12 24z"/><path fill="#FBBC05" d="M5.26 14.26A7.2 7.2 0 0 1 4.88 12c0-.79.14-1.55.38-2.26V6.64H1.26a12 12 0 0 0 0 10.72l4-3.1z"/><path fill="#EA4335" d="M12 4.78c1.76 0 3.35.61 4.6 1.8l3.45-3.45C17.95 1.19 15.23 0 12 0A12 12 0 0 0 1.26 6.64l4 3.1C6.21 6.89 8.87 4.78 12 4.78z"/></svg>`;
+
+function buildCloudSummary(attemptsList) {
+  const ov = computeOverallStats(MODULES, attemptsList);
+  return {
+    totalBestPoints: ov.totalBestPoints,
+    maxTotalPoints: ov.maxTotalPoints,
+    completedModules: ov.completedModules,
+    totalAttempts: ov.totalAttempts,
+    avgPercentage: ov.avgPercentage,
+  };
+}
+
+async function runCloudSync(showFeedback = false) {
+  if (!state.user || !state.firebaseConfigured) return;
+  if (!navigator.onLine) {
+    state.syncStatus = "offline";
+    render();
+    return;
+  }
+
+  state.syncStatus = "syncing";
+  render();
+  try {
+    const res = await syncAttemptsWithCloud(state.user, state.attempts, buildCloudSummary);
+    if (res.toSaveLocally.length > 0) {
+      await upsertAttemptsBatch(res.toSaveLocally);
+      state.attempts = await getAllAttempts();
+    }
+    state.syncStatus = "synced";
+    state.lastSyncedAt = res.syncedAt;
+    if (showFeedback) {
+      showToast(
+        `Sinxronlandi: +${res.downloadedCount} yuklandi, ${res.uploadedCount} bulutga saqlandi.`
+      );
+    } else {
+      render();
+    }
+  } catch (err) {
+    state.syncStatus = "error";
+    if (showFeedback) {
+      showToast(err?.message || "Bulut bilan sinxronlashda xatolik");
+    } else {
+      render();
+    }
+  }
+}
+
+async function syncOneAttemptToCloud(attempt) {
+  if (!state.user || !state.firebaseConfigured || !navigator.onLine) {
+    state.syncStatus = navigator.onLine ? state.syncStatus : "offline";
+    return;
+  }
+  try {
+    const synced = await pushSingleAttempt(
+      state.user,
+      attempt,
+      buildCloudSummary(state.attempts)
+    );
+    if (synced) {
+      await upsertAttemptsBatch([synced]);
+      state.attempts = await getAllAttempts();
+      if (state.currentAttempt?.id === synced.id) {
+        state.currentAttempt = synced;
+      }
+      state.syncStatus = "synced";
+      state.lastSyncedAt = synced.syncedAt;
+      render();
+    }
+  } catch {
+    state.syncStatus = "error";
+  }
+}
+
+async function setupCloudConnection() {
+  state.firebaseConfigured = isFirebaseConfigured();
+  if (!state.firebaseConfigured) {
+    state.user = null;
+    state.syncStatus = "idle";
+    return;
+  }
+
+  const res = await initCloud((user) => {
+    const prevUid = state.user?.uid || null;
+    state.user = user;
+    if (user) {
+      state.showAuthModal = false;
+      state.authError = "";
+      if (prevUid !== user.uid) {
+        runCloudSync(false);
+      }
+    } else {
+      state.syncStatus = "idle";
+    }
+    render();
+  });
+
+  if (res.error) {
+    state.authError = res.error;
+  }
+}
+
 /* ---------------- Views ---------------- */
 
+function renderAvatar(user, large = false) {
+  const initial = esc((user?.displayName || user?.email || "U").trim().charAt(0).toUpperCase());
+  const cls = large ? "user-avatar user-avatar-lg" : "user-avatar";
+  if (user?.photoURL) {
+    return `<img src="${esc(user.photoURL)}" alt="${esc(user.displayName)}" class="${cls}" referrerpolicy="no-referrer" />`;
+  }
+  return `<span class="${cls}">${initial}</span>`;
+}
+
+function renderHeaderAuthControl() {
+  if (state.user) {
+    const firstName = (state.user.displayName || "Profil").split(" ")[0];
+    return `
+      <button type="button" class="header-user-btn" id="btn-header-account">
+        ${renderAvatar(state.user, false)}
+        <span style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${esc(firstName)}</span>
+      </button>
+    `;
+  }
+  return `
+    <button type="button" class="header-user-btn guest" id="btn-header-account">
+      <span>Google kirish</span>
+    </button>
+  `;
+}
+
 function renderHeader(title, subtitle, rightHtml = "") {
+  const showBeta = title.startsWith("RentgenTest");
+  const titleHtml = showBeta
+    ? `${esc(title)} <span class="beta-tag">BETA</span>`
+    : esc(title);
+  const rightContent = rightHtml || renderHeaderAuthControl();
+
   return `
     <header class="top-header">
       <div class="brand-row">
-        <img src="./assets/icon.svg" alt="RentgenTest" class="brand-icon" />
-        <div>
-          <h1 class="brand-title">${esc(title)}</h1>
+        <img src="./assets/icon.svg" alt="RentgenTest Beta" class="brand-icon" />
+        <div style="min-width: 0;">
+          <h1 class="brand-title">${titleHtml}</h1>
           <p class="brand-subtitle">${esc(subtitle)}</p>
         </div>
       </div>
-      ${rightHtml}
+      ${rightContent}
     </header>
   `;
 }
@@ -530,8 +694,7 @@ function renderModulesTab() {
   return `
     ${renderHeader(
       "RentgenTest",
-      "18 ta modul • Har birida 24 savoldan • Jami 432 savol",
-      `<span class="badge badge-primary">5 ball/savol</span>`
+      "18 ta modul • 24 savol • Bulutli Beta"
     )}
     <main class="page-content">
       <section class="hero-card">
@@ -694,6 +857,11 @@ function renderHistoryTab() {
                         <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-bottom: 4px;">
                           <span class="badge badge-muted">${att.attemptNumber || 1}-urinish</span>
                           <span class="badge badge-primary">${modeLabel}</span>
+                          ${
+                            att.syncedAt
+                              ? `<span class="badge badge-success">Bulutda</span>`
+                              : `<span class="badge badge-muted">Lokal</span>`
+                          }
                           <span style="font-size: 0.74rem; color: var(--text-soft);">${esc(
                             formatDateTime(att.finishedAt)
                           )}</span>
@@ -721,13 +889,82 @@ function renderHistoryTab() {
   `;
 }
 
+function renderProfileCard() {
+  if (state.user) {
+    let syncBadge = `<span class="badge badge-muted">Kutilmoqda</span>`;
+    if (state.syncStatus === "syncing") {
+      syncBadge = `<span class="badge badge-info">Sinxronlanmoqda...</span>`;
+    } else if (state.syncStatus === "synced") {
+      syncBadge = `<span class="badge badge-success">Bulut bilan sinxronlangan</span>`;
+    } else if (state.syncStatus === "offline") {
+      syncBadge = `<span class="badge badge-warning">Oflayn (keyin saqlanadi)</span>`;
+    } else if (state.syncStatus === "error") {
+      syncBadge = `<span class="badge badge-danger">Sinxronlash xatosi</span>`;
+    }
+
+    const syncedCount = state.attempts.filter((a) => Boolean(a.syncedAt)).length;
+    return `
+      <section class="profile-card">
+        <div style="display: flex; align-items: center; gap: 12px;">
+          ${renderAvatar(state.user, true)}
+          <div style="min-width: 0; flex: 1;">
+            <div style="font-weight: 800; font-size: 1rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">
+              ${esc(state.user.displayName)}
+            </div>
+            <div style="font-size: 0.8rem; color: var(--text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">
+              ${esc(state.user.email)}
+            </div>
+            <div style="margin-top: 5px; display: flex; gap: 6px; flex-wrap: wrap;">
+              ${syncBadge}
+              <span class="badge badge-muted">${syncedCount}/${state.attempts.length} bulutda</span>
+            </div>
+          </div>
+        </div>
+        <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 8px;">
+          <button type="button" class="btn btn-primary btn-sm" id="btn-sync-now" ${
+            state.syncStatus === "syncing" ? "disabled" : ""
+          }>
+            Hozir sinxronlash
+          </button>
+          <button type="button" class="btn btn-outline btn-sm" id="btn-signout-google">
+            Hisobdan chiqish
+          </button>
+        </div>
+      </section>
+    `;
+  }
+
+  return `
+    <section class="profile-card">
+      <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px;">
+        <div style="font-weight: 800; font-size: 0.98rem;">Google hisob va Firebase bulut</div>
+        <span class="badge ${state.firebaseConfigured ? "badge-success" : "badge-warning"}">
+          ${state.firebaseConfigured ? "Firebase ulangan" : "Sozlash kerak"}
+        </span>
+      </div>
+      <div style="font-size: 0.82rem; color: var(--text-muted);">
+        Google orqali kirsangiz, ismingiz, pochtangiz va barcha test natijalaringiz Firebase bulutida saqlanadi.
+      </div>
+      <button type="button" class="google-btn" id="btn-open-auth-from-stats">
+        ${GOOGLE_G_SVG}
+        <span>Google orqali kirish / ro'yxatdan o'tish</span>
+      </button>
+      <button type="button" class="btn btn-outline btn-sm btn-block" id="btn-open-fb-setup">
+        ${state.firebaseConfigured ? "Firebase konfiguratsiyasini ko'rish / almashtirish" : "Firebase konfiguratsiyasini ulash"}
+      </button>
+    </section>
+  `;
+}
+
 function renderStatsTab() {
   const overall = computeOverallStats(MODULES, state.attempts);
   const s = state.settings;
 
   return `
-    ${renderHeader("Statistika va Sozlamalar", "Natijalar tahlili va ilova boshqaruvi")}
+    ${renderHeader("Statistika va Profil", "Bulutli sinxronlash, natijalar va sozlamalar")}
     <main class="page-content">
+      ${renderProfileCard()}
+
       <div class="kpi-grid">
         <div class="kpi-card">
           <div class="kpi-lbl">Umumiy ball</div>
@@ -1246,6 +1483,97 @@ function renderInstallGuideSheet() {
   `;
 }
 
+function renderAuthModal() {
+  if (!state.showAuthModal) return "";
+  return `
+    <div class="sheet-backdrop" id="auth-sheet-backdrop">
+      <div class="sheet-panel" role="dialog" aria-modal="true">
+        <div class="sheet-handle"></div>
+        <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px;">
+          <div>
+            <span class="badge badge-primary">RentgenTest Beta</span>
+            <h2 class="sheet-title" style="margin-top: 6px;">Google orqali kirish</h2>
+          </div>
+          <button type="button" class="install-close" id="btn-close-auth-modal" aria-label="Yopish">✕</button>
+        </div>
+
+        <p style="margin: 0; font-size: 0.86rem; color: var(--text-muted);">
+          Ismingiz, elektron pochtangiz va barcha test urinishlaringiz Firebase bulutida saqlanadi — Android, iPhone va kompyuterda natijalaringiz yo'qolmaydi.
+        </p>
+
+        ${
+          !state.firebaseConfigured
+            ? `<div class="step-card" style="border-color: var(--warning); background: var(--warning-soft); font-size: 0.82rem;">
+                <strong>Firebase kalitlari hali kiritilmagan.</strong><br/>
+                Google kirishni ishga tushirish uchun Firebase Console dan olingan konfiguratsiyani ulang yoki hozircha mehmon sifatida foydalaning.
+              </div>`
+            : ""
+        }
+
+        ${
+          state.authError
+            ? `<div class="feedback-banner wrong" style="font-size: 0.82rem;">${esc(state.authError)}</div>`
+            : ""
+        }
+
+        <button
+          type="button"
+          class="google-btn"
+          id="btn-google-signin"
+          ${!state.firebaseConfigured || state.authBusy ? "disabled" : ""}
+        >
+          ${GOOGLE_G_SVG}
+          <span>${state.authBusy ? "Kirilmoqda..." : "Google orqali kirish / ro'yxatdan o'tish"}</span>
+        </button>
+
+        ${
+          !state.firebaseConfigured
+            ? `<button type="button" class="btn btn-primary btn-sm btn-block" id="btn-auth-to-fb-setup">
+                Firebase konfiguratsiyasini ulash
+              </button>`
+            : ""
+        }
+
+        <button type="button" class="btn btn-secondary btn-sm btn-block" id="btn-continue-guest">
+          Mehmon sifatida davom etish
+        </button>
+      </div>
+    </div>
+  `;
+}
+
+function renderFirebaseSetupModal() {
+  if (!state.showFirebaseSetupModal) return "";
+  const hasRuntime = Boolean(getRuntimeFirebaseConfig());
+  return `
+    <div class="sheet-backdrop" id="fb-setup-backdrop">
+      <div class="sheet-panel" role="dialog" aria-modal="true">
+        <div class="sheet-handle"></div>
+        <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px;">
+          <h2 class="sheet-title">Firebase konfiguratsiyasini ulash</h2>
+          <button type="button" class="install-close" id="btn-close-fb-setup" aria-label="Yopish">✕</button>
+        </div>
+        <div style="font-size: 0.82rem; color: var(--text-muted);">
+          Firebase Console → Project Settings → Web app dan olingan <code>firebaseConfig</code> obyektini shu yerga joylang (Authentication → Google va Firestore yoqilgan bo'lishi kerak):
+        </div>
+        <textarea
+          id="fb-config-input"
+          class="config-textarea"
+          placeholder='{\n  "apiKey": "...",\n  "authDomain": "...firebaseapp.com",\n  "projectId": "...",\n  "storageBucket": "...",\n  "messagingSenderId": "...",\n  "appId": "..."\n}'
+        >${esc(state.firebaseConfigDraft)}</textarea>
+        <div style="display: grid; grid-template-columns: ${hasRuntime ? "1fr 1fr" : "1fr"}; gap: 8px;">
+          <button type="button" class="btn btn-primary btn-sm" id="btn-save-fb-config">Saqlash va ulash</button>
+          ${
+            hasRuntime
+              ? `<button type="button" class="btn btn-danger btn-sm" id="btn-reset-fb-config">Tozalash</button>`
+              : ""
+          }
+        </div>
+      </div>
+    </div>
+  `;
+}
+
 function renderLaunchSheet() {
   if (!state.sheetModuleId) return "";
   const mod = MODULES.find((m) => m.id === state.sheetModuleId);
@@ -1392,6 +1720,8 @@ function render() {
 
   bodyHtml += renderLaunchSheet();
   bodyHtml += renderInstallGuideSheet();
+  bodyHtml += renderAuthModal();
+  bodyHtml += renderFirebaseSetupModal();
   bodyHtml += renderConfirmModal();
   if (state.toastMessage) {
     bodyHtml += `<div class="toast">${esc(state.toastMessage)}</div>`;
@@ -1404,6 +1734,111 @@ function render() {
 /* ---------------- Event Binding ---------------- */
 
 function bindEvents() {
+  // Header account & Auth / Firebase setup modals
+  document.getElementById("btn-header-account")?.addEventListener("click", () => {
+    if (state.user) {
+      state.tab = "stats";
+      state.view = "tabs";
+      render();
+      window.scrollTo({ top: 0 });
+    } else {
+      state.authError = "";
+      state.showAuthModal = true;
+      render();
+    }
+  });
+  document.getElementById("btn-open-auth-from-stats")?.addEventListener("click", () => {
+    state.authError = "";
+    state.showAuthModal = true;
+    render();
+  });
+  document.getElementById("btn-close-auth-modal")?.addEventListener("click", async () => {
+    state.showAuthModal = false;
+    state.settings = await saveSettings({ guestDismissedAuth: true });
+    render();
+  });
+  document.getElementById("btn-continue-guest")?.addEventListener("click", async () => {
+    state.showAuthModal = false;
+    state.settings = await saveSettings({ guestDismissedAuth: true });
+    render();
+  });
+  document.getElementById("auth-sheet-backdrop")?.addEventListener("click", async (e) => {
+    if (e.target.id === "auth-sheet-backdrop") {
+      state.showAuthModal = false;
+      state.settings = await saveSettings({ guestDismissedAuth: true });
+      render();
+    }
+  });
+  document.getElementById("btn-google-signin")?.addEventListener("click", async () => {
+    state.authBusy = true;
+    state.authError = "";
+    render();
+    try {
+      await signInWithGoogle();
+      state.showAuthModal = false;
+      showToast("Google hisobingizga muvaffaqiyatli kirdingiz!");
+    } catch (err) {
+      state.authError = err?.message || "Google orqali kirishda xatolik yuz berdi.";
+    } finally {
+      state.authBusy = false;
+      render();
+    }
+  });
+  document.getElementById("btn-signout-google")?.addEventListener("click", async () => {
+    await signOutGoogle();
+    state.user = null;
+    state.syncStatus = "idle";
+    render();
+    showToast("Hisobdan chiqdingiz.");
+  });
+  document.getElementById("btn-sync-now")?.addEventListener("click", () => {
+    runCloudSync(true);
+  });
+
+  const openFbSetup = () => {
+    const cur = getRuntimeFirebaseConfig();
+    state.firebaseConfigDraft = cur ? JSON.stringify(cur, null, 2) : "";
+    state.showAuthModal = false;
+    state.showFirebaseSetupModal = true;
+    render();
+  };
+  document.getElementById("btn-open-fb-setup")?.addEventListener("click", openFbSetup);
+  document.getElementById("btn-auth-to-fb-setup")?.addEventListener("click", openFbSetup);
+  document.getElementById("btn-close-fb-setup")?.addEventListener("click", () => {
+    state.showFirebaseSetupModal = false;
+    render();
+  });
+  document.getElementById("fb-setup-backdrop")?.addEventListener("click", (e) => {
+    if (e.target.id === "fb-setup-backdrop") {
+      state.showFirebaseSetupModal = false;
+      render();
+    }
+  });
+  document.getElementById("fb-config-input")?.addEventListener("input", (e) => {
+    state.firebaseConfigDraft = e.target.value;
+  });
+  document.getElementById("btn-save-fb-config")?.addEventListener("click", async () => {
+    try {
+      const cfg = parseFirebaseConfigInput(state.firebaseConfigDraft);
+      saveRuntimeFirebaseConfig(cfg);
+      state.showFirebaseSetupModal = false;
+      await setupCloudConnection();
+      state.showAuthModal = true;
+      render();
+      showToast("Firebase ulandi! Endi Google orqali kirishingiz mumkin.");
+    } catch (err) {
+      showToast(err?.message || "Konfiguratsiyani o'qishda xatolik.");
+    }
+  });
+  document.getElementById("btn-reset-fb-config")?.addEventListener("click", async () => {
+    clearRuntimeFirebaseConfig();
+    state.firebaseConfigDraft = "";
+    state.showFirebaseSetupModal = false;
+    await setupCloudConnection();
+    render();
+    showToast("Lokal Firebase konfiguratsiyasi tozalandi.");
+  });
+
   // Bottom tabs
   document.querySelectorAll("[data-tab]").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -1728,8 +2163,18 @@ async function bootstrap() {
   state.settings = settings;
   state.draftsMap = new Map(drafts.map((d) => [d.moduleId, d]));
   applyTheme(settings.theme);
+  await setupCloudConnection();
+  if (!state.user && !settings.guestDismissedAuth) {
+    state.showAuthModal = true;
+  }
   state.ready = true;
   render();
+
+  window.addEventListener("online", () => {
+    if (state.user && state.firebaseConfigured) {
+      runCloudSync(false);
+    }
+  });
 
   window.addEventListener("beforeinstallprompt", (e) => {
     e.preventDefault();

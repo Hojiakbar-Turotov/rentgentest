@@ -1,7 +1,7 @@
 {
   "id": "/",
-  "name": "RentgenTest — Rentgenologiya Testlari",
-  "short_name": "RentgenTest",
+  "name": "RentgenTest Beta — Bulutli Test Ilovasi",
+  "short_name": "RentgenTest Beta",
   "description": "18 ta modul (har birida 24 savol), ball tizimi, barcha urinishlar tarixi va cheksiz qayta yechish.",
   "start_url": "/",
   "scope": "/",

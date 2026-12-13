@@ -1,4 +1,4 @@
-const CACHE_NAME = "rentgentest-v4";
+const CACHE_NAME = "rentgentest-beta-v1";
 const ASSETS = [
   "./",
   "./index.html",
@@ -7,6 +7,8 @@ const ASSETS = [
   "./js/app.js",
   "./js/db.js",
   "./js/scoring.js",
+  "./js/firebase-config.js",
+  "./js/cloud.js",
   "./data/questions.js",
   "./data/questions.json",
   "./assets/icon.svg",
@@ -34,6 +36,10 @@ self.addEventListener("activate", (event) => {
 
 self.addEventListener("fetch", (event) => {
   if (event.request.method !== "GET") return;
+  const url = new URL(event.request.url);
+  if (url.origin !== self.location.origin) {
+    return;
+  }
   event.respondWith(
     caches.match(event.request).then((cached) => {
       if (cached) return cached;
