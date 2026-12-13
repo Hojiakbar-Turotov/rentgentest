@@ -1,0 +1,12 @@
+node_modules/
+android/
+ios/
+dist/
+.vercel/
+__pycache__/
+*.pyc
+*.keystore
+*.jks
+*.p12
+*.mobileprovision
+.DS_Store

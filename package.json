@@ -1,0 +1,21 @@
+{
+  "name": "rentgen-test-app",
+  "version": "1.0.0",
+  "private": true,
+  "description": "RentgenTest — Android va iPhone uchun 18 modulli rentgenologiya test ilovasi",
+  "scripts": {
+    "start": "python start_app.py",
+    "build:questions": "python scripts/build_questions.py",
+    "cap:sync": "npx cap sync",
+    "cap:android": "npx cap open android",
+    "cap:ios": "npx cap open ios"
+  },
+  "dependencies": {
+    "@capacitor/core": "^6.0.0"
+  },
+  "devDependencies": {
+    "@capacitor/android": "^6.0.0",
+    "@capacitor/cli": "^6.0.0",
+    "@capacitor/ios": "^6.0.0"
+  }
+}

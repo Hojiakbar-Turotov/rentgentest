@@ -1,0 +1,12 @@
+.git
+.github
+scripts
+android
+ios
+node_modules
+dist
+start_app.py
+README.md
+capacitor.config.json
+package.json
+package-lock.json
